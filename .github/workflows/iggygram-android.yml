@@ -1,0 +1,227 @@
+# Builds Telegram for Android (Standalone) for the iggygram server.
+#
+# Lives in a fork of TelegramMessenger/Telegram-Android, branch `iggygram`
+# (commit 4a0740d, 13.4.6, layer 237, with docs/android.patch applied), as
+# .github/workflows/iggygram-android.yml; see docs/CLIENTS.md.
+#
+# Repository secrets:
+#   IGGYGRAM_DC_IP, IGGYGRAM_DC_PORT  the address clients connect to;
+#   ANDROID_KEYSTORE_BASE64           the signing key (base64 of a .jks);
+#   ANDROID_KEYSTORE_PASSWORD         its password (store and key);
+#   ANDROID_KEY_ALIAS                 its alias.
+# Without the keystore secrets the repository's public test key signs the
+# APK: it installs, but anyone could sign an "update" of it.
+
+name: iggygram Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      arm64_v8a:
+        description: 'arm64-v8a — современные Android-телефоны'
+        type: boolean
+        default: true
+      x86_64:
+        description: 'x86_64 — 64-битные эмуляторы ПК (LDPlayer, BlueStacks)'
+        type: boolean
+        default: true
+      armeabi_v7a:
+        description: 'armeabi-v7a — старые 32-битные Android-телефоны'
+        type: boolean
+        default: false
+      x86:
+        description: 'x86 — старые 32-битные эмуляторы ПК'
+        type: boolean
+        default: false
+      one_apk:
+        description: 'Один общий APK (выключи, чтобы получить отдельный APK на каждую архитектуру)'
+        type: boolean
+        default: true
+
+jobs:
+  plan:
+    name: Select targets
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.pick.outputs.targets }}
+    steps:
+      - name: Build target list.
+        id: pick
+        env:
+          IN_ARM64: ${{ inputs.arm64_v8a }}
+          IN_X86_64: ${{ inputs.x86_64 }}
+          IN_ARM32: ${{ inputs.armeabi_v7a }}
+          IN_X86: ${{ inputs.x86 }}
+          IN_ONE: ${{ inputs.one_apk }}
+        run: |
+          TARGETS=$(python3 -c '
+          import json, os
+          abis = []
+          if os.environ.get("IN_ARM64") == "true":
+              abis.append("arm64-v8a")
+          if os.environ.get("IN_X86_64") == "true":
+              abis.append("x86_64")
+          if os.environ.get("IN_ARM32") == "true":
+              abis.append("armeabi-v7a")
+          if os.environ.get("IN_X86") == "true":
+              abis.append("x86")
+          if not abis:
+              items = []
+          elif os.environ.get("IN_ONE") == "true":
+              items = [{
+                  "label": "+".join(abis),
+                  "artifact": "iggygram-android",
+                  "filename": "iggygram.apk",
+                  "abis": ",".join(abis),
+              }]
+          else:
+              items = [{
+                  "label": a,
+                  "artifact": "iggygram-android-" + a,
+                  "filename": "iggygram-" + a + ".apk",
+                  "abis": a,
+              } for a in abis]
+          print(json.dumps(items))
+          ')
+          echo "Selected: $TARGETS"
+          if [ "$TARGETS" = "[]" ]; then
+            echo "Select at least one architecture checkbox." >&2
+            exit 1
+          fi
+          echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
+
+  android:
+    name: Android APK (${{ matrix.target.label }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.plan.outputs.targets) }}
+
+    env:
+      IGGYGRAM_ABIS: ${{ matrix.target.abis }}
+      CCACHE_DIR: /tmp/ccache
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '6'
+      CCACHE_SLOPPINESS: 'time_macros,pch_defines'
+
+    steps:
+      # The image has far more software than this build needs.
+      - name: Free disk space.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup "$AGENT_TOOLSDIRECTORY/CodeQL" || true
+          df -h /
+
+      - name: Clone.
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Server address.
+        env:
+          DC_IP: ${{ secrets.IGGYGRAM_DC_IP }}
+          DC_PORT: ${{ secrets.IGGYGRAM_DC_PORT }}
+        run: |
+          if [ -z "$DC_IP" ] || [ -z "$DC_PORT" ]; then
+            echo "Set the repository secrets IGGYGRAM_DC_IP and IGGYGRAM_DC_PORT." >&2
+            exit 1
+          fi
+          FILE=TMessagesProj/jni/tgnet/ConnectionsManager.cpp
+          sed -i "s/IGGYGRAM_DC_IP/$DC_IP/; s/IGGYGRAM_DC_PORT/$DC_PORT/g" "$FILE"
+          if grep -q IGGYGRAM_DC "$FILE"; then
+            echo "The address was not put in." >&2
+            exit 1
+          fi
+
+      # Passwords go to Gradle as -P (they override gradle.properties and
+      # need no escaping); one password for the store and the key, as
+      # keytool makes PKCS12 stores.
+      - name: Signing key.
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE" ] && [ -n "$PASSWORD" ] && [ -n "$ALIAS" ]; then
+            echo "$KEYSTORE" | base64 -d > TMessagesProj/config/release.keystore
+            echo "OWN_KEY=1" >> "$GITHUB_ENV"
+            echo "Signing with the repository's own key."
+          else
+            echo "::warning::No signing key in secrets: the APK is signed with the public test key."
+          fi
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle cache.
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install ccache and nasm.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache nasm
+          mkdir -p "$CCACHE_DIR"
+
+      # Shared ccache across ABIs: ccache hashes target compiler flags, so
+      # arm64-v8a / x86_64 / armeabi-v7a / x86 objects coexist cleanly in one cache.
+      - name: Native C/C++ cache (ccache).
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ccache
+          key: ccache-android-shared-${{ hashFiles('TMessagesProj/jni/CMakeLists.txt', 'TMessagesProj/jni/voip/CMakeLists.txt') }}-${{ github.run_id }}-${{ matrix.target.label }}
+          restore-keys: |
+            ccache-android-shared-${{ hashFiles('TMessagesProj/jni/CMakeLists.txt', 'TMessagesProj/jni/voip/CMakeLists.txt') }}-
+            ccache-android-arm64-v8a-${{ hashFiles('TMessagesProj/jni/CMakeLists.txt', 'TMessagesProj/jni/voip/CMakeLists.txt') }}-
+            ccache-android-shared-
+            ccache-android-
+
+      # As the official Dockerfile: SDK 36, NDK 27.2.12479018, CMake 3.22.1.
+      - name: Android SDK.
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" "build-tools;36.0.0" "platforms;android-36" "platform-tools" \
+            "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Build.
+        env:
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          ccache -z
+          SIGNING=()
+          if [ "$OWN_KEY" = 1 ]; then
+            SIGNING=("-PRELEASE_STORE_PASSWORD=$PASSWORD" "-PRELEASE_KEY_PASSWORD=$PASSWORD" "-PRELEASE_KEY_ALIAS=$ALIAS")
+          fi
+          ./gradlew --build-cache "${SIGNING[@]}" "-PIGGYGRAM_ABIS=$IGGYGRAM_ABIS" :TMessagesProj_AppStandalone:assembleAfatStandalone --stacktrace
+          ccache -s
+
+      - name: Collect the APK.
+        run: |
+          APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name '*.apk' | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "No APK was built." >&2
+            exit 1
+          fi
+          mkdir artifact
+          OUT="artifact/${{ matrix.target.filename }}"
+          cp "$APK" "$OUT"
+          # The certificate's SHA-256: the same in every build signed with the same key.
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$OUT" | grep -i sha-256
+          unzip -l "$OUT" | grep 'lib/.*\.so' | head -n 30 || true
+          ls -lh artifact
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target.artifact }}
+          path: artifact/
+          retention-days: 14

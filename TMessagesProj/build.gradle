@@ -158,6 +158,13 @@ android {
     defaultConfig {
         minSdk 23
 
+        def abis = (project.findProperty("IGGYGRAM_ABIS") ?: "arm64-v8a").toString().split(",").collect { it.trim() }.findAll { !it.isEmpty() }
+
+        ndk {
+            // iggygram: compile only the requested ABI(s) instead of all 4.
+            abiFilters.addAll(abis)
+        }
+
         vectorDrawables.generatedDensities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi']
 
         multiDexEnabled true
@@ -167,6 +174,7 @@ android {
                 version '3.22.1'
                 arguments '-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23' //, '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
                 targets 'tmessages.49', 'twidget'
+                abiFilters.addAll(abis)
             }
         }
     }
@@ -228,7 +236,7 @@ android {
             matchingFallbacks = ['release']
             jniDebuggable false
             multiDexEnabled true
-            ndk.debugSymbolLevel = 'FULL'
+            ndk.debugSymbolLevel = 'NONE'
             buildConfigField "String", "BUILD_VERSION_STRING", "\"" + APP_VERSION_NAME + "\""
             buildConfigField "String", "BETA_URL", "\"\""
             buildConfigField "boolean", "DEBUG_VERSION", "false"
@@ -241,7 +249,7 @@ android {
             jniDebuggable false
             shrinkResources false
             multiDexEnabled true
-            ndk.debugSymbolLevel = 'FULL'
+            ndk.debugSymbolLevel = 'NONE'
             buildConfigField "String", "BUILD_VERSION_STRING", "\"" + APP_VERSION_NAME + "\""
             buildConfigField "String", "BETA_URL", "\"\""
             buildConfigField "boolean", "DEBUG_VERSION", "false"
